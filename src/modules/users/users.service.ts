@@ -9,7 +9,7 @@ import {
 import { DataSource } from 'typeorm';
 import { Redis } from 'ioredis';
 
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
 
 import * as bcrypt from 'bcrypt';
 
@@ -21,6 +21,8 @@ import { VerifyOtpDto } from '../sms/verifyotpDto.js';
 import { UserLoginDto } from './dto/userLoginDto.js';
 import { JwtService } from '@nestjs/jwt';
 import { ForgetPasswordSendOtpDto } from './dto/forgetPasswordSendOtpDto.js';
+import { ForgetPasswordVerifyOtpDto } from './dto/forgetPasswodVerifyOtp.js';
+import { UpdateResetPasswordDto } from './dto/updateResetPasswordDto.js';
 
 @Injectable()
 export class UsersService {
@@ -243,10 +245,12 @@ export class UsersService {
     }
   }
 
+
+  //Used to send OTP to user for forget password
   async forgetPasswordSendOtp(forgetPasswordSendOtpDto: ForgetPasswordSendOtpDto,) {
     const { mobileno, email } = forgetPasswordSendOtpDto;
     const isExisting: Array<UserRegistationDto & { id: number }> =
-      await this.dataSource.query(`SELECT * FROM "user" WHERE moblieno  = $1 AND email = $2`,[mobileno, email],);
+      await this.dataSource.query(`SELECT * FROM "user" WHERE mobileno  = $1 AND email = $2`,[mobileno, email],);
     if (isExisting.length < 0) {
       throw new Error('Invalid User Name or Password');
       return;
@@ -298,7 +302,108 @@ export class UsersService {
     }
   }
 
-  
+
+  async verifyForgetPasswordOtp(forgetPasswordVerifyOtpDto : ForgetPasswordVerifyOtpDto){
+    const { mobileno , email , otp} = forgetPasswordVerifyOtpDto;
+    const redisKey = `otp:forget:${mobileno}`;
+    const attemptsKey = `otp:forget:attempts:${mobileno}`;
+    const cooldownKey = `otp:forget:cooldown:${mobileno}`;
+    try{
+    const pendingdata = await this.redis.get(redisKey);
+       
+    if (!pendingdata) {
+      throw new BadRequestException('OTP expired or not found');
+    }
+
+    const pending = JSON.parse(pendingdata);
+
+    if(pending.email !== email || pending.mobileno !== mobileno){
+      throw new BadRequestException('Invalid email or mobile number');
+    }
+    const attempt = await this.redis.incr(attemptsKey);
+    if (attempt === 1) {
+      await this.redis.expire(attemptsKey, 600);
+    }
+    if (attempt > 5){
+      await this.redis.del(redisKey);
+      await this.redis.del(attemptsKey);
+      await this.redis.del(cooldownKey);
+      throw new BadRequestException('Maximum OTP attempts exceeded. Please request a new OTP.');
+    }
+
+    const enterOtpHash = this.hashOtp(otp);
+    const storedOtpHash = Buffer.from(pending.otpHash , 'hex');
+    const enteredOtpHash = Buffer.from(enterOtpHash , 'hex');
+    
+    const isValidOtp = storedOtpHash.length === enteredOtpHash.length && timingSafeEqual(storedOtpHash , enteredOtpHash);
+    if(!isValidOtp){
+      throw new BadRequestException(`Invalid OTP. ${5 - attempt} attempts remaining`);
+    }
+
+
+    await this.redis.del(redisKey);
+    await this.redis.del(attemptsKey);
+    await this.redis.del(cooldownKey);
+
+    const jti = randomUUID(); 
+    await this.redis.set(`reset-jti:${pending.userId}`,jti, 'EX', 600);
+    
+    const resetToken = await this.jwtService.signAsync({sub : pending.userId , purpose: 'reset-this-password', jti} , {secret : process.env.RESET_JWT_SECRET, expiresIn : '10m'});
+
+    return{
+      success : true,
+      message : 'OTP verified successfully',
+      resetToken : resetToken
+    }
+    }catch(error){
+      throw error;
+    }
+  }
+
+
+  async updateResetPassword(updateResetPasswordDto : UpdateResetPasswordDto){
+    const { resetToken , newPassword } = updateResetPasswordDto;
+    try{
+      
+      const decoded = await this.jwtService.verifyAsync(resetToken , {secret : process.env.RESET_JWT_SECRET});
+      if(!decoded.sub || decoded.purpose !== 'reset-this-password'){
+        throw new BadRequestException('Invalid reset token');
+      }
+      const storedJti = await this.redis.get(`reset-jti:${decoded.sub}`);
+      if(!storedJti || storedJti !== decoded.jti){
+        throw new BadRequestException('Invalid or expired reset token');
+      }
+
+      const hashPassword = await bcrypt.hash(newPassword , 10);
+      const result = await this.dataSource.query(`UPDATE "user" SET password = $1 WHERE id = $2 RETURNING id , fname , lname , mobileno , email , "createdAt" `, [hashPassword, decoded.sub] );
+
+      if(result.length === 0){
+        throw new BadRequestException('User not found');
+      }
+
+      await this.redis.del(`reset-jti:${decoded.sub}`);
+
+      return{
+        success : true,
+        message : 'Password updated successfully',
+        user : result[0]
+      }
+
+    }catch(error){
+       if (
+      error instanceof BadRequestException
+    ) {
+      throw error;
+    }
+
+    throw new BadRequestException(
+      'Invalid or expired password reset token',
+    );
+    }
+  }
+
+
+
 
 
 
