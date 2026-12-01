@@ -181,10 +181,16 @@ export class UsersService {
       await this.redis.del(attemptsKey);
 
       await this.redis.del(`otp:cooldown:${mobileno}`);
+      const payload = {
+        sub: registation.mobileno,
+        email: registation.email,
+      };
+      const accessRoken = await this.jwtService.signAsync(payload);
       return {
         success: true,
         message: 'Registration successful',
         user: result[0],
+        access_token: accessRoken,
       };
     } catch (error) {
       const dbError = error as { code?: string };
